@@ -1849,7 +1849,32 @@ uint64_t semaphore_destroy(uint32_t name) {
   return 0;
 }
 
+// semaphore_port() without the IPC lock. A port destroyed meanwhile fails the generation
+// check, or takes a count no one waits for, as under the lock.
+static Port* semaphore_port_unlocked(uint32_t name) {
+  Entry* e = entry(name);
+  if (!e) return nullptr;
+  const uint32_t id = __atomic_load_n(&e->port, __ATOMIC_ACQUIRE);
+  const uint32_t gen = __atomic_load_n(&e->port_gen, __ATOMIC_RELAXED);
+  if (!__atomic_load_n(&e->send_urefs, __ATOMIC_RELAXED) || id >= kMaxPorts) return nullptr;
+  Port& p = g->ports[id];
+  if (__atomic_load_n(&p.gen, __ATOMIC_ACQUIRE) != gen || !p.used || !p.alive || p.kind != Kind::kKobj ||
+      p.kobj != mig::Kobj::kSemaphore || p.hook_task >= 0)
+    return nullptr;
+  return &p;
+}
+
+// The count is atomic, so a signal, and a wait that finds a count, take no IPC lock (Unity's
+// job system signals thousands of times a second).
 uint64_t semaphore_signal(uint32_t name, bool all) {
+  if (!all) {
+    if (Port* p = semaphore_port_unlocked(name)) {
+      __atomic_fetch_add(&p->kobj_data, 1, __ATOMIC_SEQ_CST);
+      p->seq.fetch_add(1, std::memory_order_seq_cst);
+      if (p->waiters.load(std::memory_order_seq_cst) > 0) shm::futex_wake_one(&p->seq);
+      return 0;
+    }
+  }
   IpcHold h;
   Port* p = semaphore_port(name);
   if (!p) return not_a_semaphore(name);
@@ -1859,10 +1884,32 @@ uint64_t semaphore_signal(uint32_t name, bool all) {
     p->seqno++;
     wake(static_cast<uint32_t>(p - g->ports), true);
   } else {
-    p->kobj_data++;
+    __atomic_fetch_add(&p->kobj_data, 1, __ATOMIC_SEQ_CST);
     wake(static_cast<uint32_t>(p - g->ports), false);
   }
   return 0;
+}
+
+constexpr uint64_t kSemSpinUs = 30;  // a job system signals its workers again within microseconds
+
+static inline uint64_t sem_ticks() {
+  uint64_t v;
+  asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+static inline uint64_t sem_tick_rate() {
+  uint64_t v;
+  asm volatile("mrs %0, cntfrq_el0" : "=r"(v));
+  return v;
+}
+
+// Takes one of `p`'s count, if it has one.
+static bool semaphore_take(Port* p) {
+  uint64_t c = __atomic_load_n(&p->kobj_data, __ATOMIC_SEQ_CST);
+  while (c)
+    if (__atomic_compare_exchange_n(&p->kobj_data, &c, c - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return true;
+  return false;
 }
 
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
@@ -1876,6 +1923,19 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     int64_t t = now();
     deadline = timeout_ns > INT64_MAX - t ? INT64_MAX : t + timeout_ns;
   }
+  if (Port* p = semaphore_port_unlocked(name)) {
+    if (semaphore_take(p)) return 0;
+    // Spin briefly before sleeping, not yet counted as a waiter: a signal that comes meanwhile
+    // makes no futex call.
+    static const uint64_t spin = kSemSpinUs * sem_tick_rate() / 1000000;
+    if (timeout_ns != 0) {
+      const uint64_t t0 = sem_ticks();
+      do {
+        asm volatile("yield");
+        if (__atomic_load_n(&p->kobj_data, __ATOMIC_RELAXED) && semaphore_take(p)) return 0;
+      } while (sem_ticks() - t0 < spin);
+    }
+  }
   bool waited = false;
   uint32_t gen = 0;
   while (true) {
@@ -1887,17 +1947,22 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
       p = semaphore_port(name);
       if (!p) return waited ? 37 /*KERN_TERMINATED*/ : not_a_semaphore(name);
       if (waited && p->seqno != gen) return 0;
-      if (p->kobj_data) {
-        --p->kobj_data;
+      // Register as a waiter before reading the count: an unlocked signal adds to the count
+      // before it reads the waiters, so it either is seen here or wakes this wait.
+      seq = p->seq.load(std::memory_order_seq_cst);
+      p->waiters.fetch_add(1, std::memory_order_seq_cst);
+      if (semaphore_take(p)) {
+        p->waiters.fetch_sub(1, std::memory_order_relaxed);
         return 0;
       }
-      if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
+      if (timeout_ns >= 0 && (left = deadline - now()) <= 0) {
+        p->waiters.fetch_sub(1, std::memory_order_relaxed);
+        return 49;
+      }
       if (!waited) {
         gen = p->seqno;
         waited = true;
       }
-      seq = p->seq.load(std::memory_order_relaxed);
-      p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
     bool interrupted = false;
     shm::wait(&p->seq, seq, left, &interrupted);
